@@ -1,0 +1,31 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+Mac working files/.venv/
+For_distribution/Mac/Open source files (to tinker with)/.venv/
+
+# Build artifacts (personal-signed, not for distribution)
+Mac working files/build/
+Mac working files/dist/
+
+# Daemon runtime output (created when watcher runs)
+Mac working files/.screen-context/
+.screen-context/
+
+# Swift build
+*.o
+*.d
+DerivedData/
+
+# Local Claude Code settings (contains session-specific paths)
+.claude/settings.local.json

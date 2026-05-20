@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# wctl — control the screen watcher daemon.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CTX="$ROOT/.screen-context"
+PID_FILE="$CTX/daemon.pid"
+DAEMON_LOG="$CTX/daemon.log"
+OCR_LOG="$CTX/ocr.log"
+PY="${PYTHON:-python3}"
+VENV_PY="$ROOT/.venv/bin/python3"
+[[ -x "$VENV_PY" ]] && PY="$VENV_PY"
+
+mkdir -p "$CTX"
+
+is_running() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null || echo "")
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+cmd_start() {
+  local interval="${1:-3}"
+  if is_running; then
+    echo "watcher already running (pid $(cat "$PID_FILE"))"
+    exit 1
+  fi
+  rm -f "$PID_FILE"
+  nohup "$PY" "$ROOT/watcher.py" --interval "$interval" >>"$DAEMON_LOG" 2>&1 &
+  echo $! >"$PID_FILE"
+  sleep 0.3
+  if is_running; then
+    echo "watcher started (pid $(cat "$PID_FILE"), interval ${interval}s)"
+  else
+    echo "watcher failed to start — see $DAEMON_LOG"
+    exit 1
+  fi
+}
+
+cmd_stop() {
+  if ! is_running; then
+    echo "watcher not running"
+    rm -f "$PID_FILE"
+    return
+  fi
+  local pid
+  pid=$(cat "$PID_FILE")
+  kill -TERM "$pid"
+  for _ in 1 2 3 4 5; do
+    sleep 0.3
+    kill -0 "$pid" 2>/dev/null || break
+  done
+  rm -f "$PID_FILE"
+  echo "watcher stopped"
+}
+
+cmd_status() {
+  if is_running; then
+    local pid lines last
+    pid=$(cat "$PID_FILE")
+    lines=$([[ -f "$OCR_LOG" ]] && wc -l <"$OCR_LOG" | tr -d ' ' || echo 0)
+    last=$([[ -f "$CTX/latest.txt" ]] && date -r "$CTX/latest.txt" "+%H:%M:%S" || echo "—")
+    echo "running   pid=$pid  ocr.log lines=$lines  last tick=$last"
+  else
+    echo "stopped"
+  fi
+}
+
+cmd_tail() {
+  local n="${1:-50}"
+  [[ -f "$OCR_LOG" ]] || { echo "no ocr.log yet"; return; }
+  tail -n "$n" "$OCR_LOG"
+}
+
+cmd_clear() {
+  : >"$OCR_LOG" 2>/dev/null || true
+  rm -f "$CTX/latest.txt" "$CTX/latest.png" "$CTX/.hook-cursor"
+  rm -f "$CTX/keyframes/"*.png 2>/dev/null || true
+  echo "cleared"
+}
+
+usage() {
+  cat <<EOF
+Usage: ./wctl <command>
+
+  start [interval]   start watcher (default interval: 3 sec)
+  stop               stop watcher
+  status             show daemon status
+  tail [n]           show last n lines of ocr.log (default 50)
+  clear              wipe ocr.log + latest.* + keyframes
+EOF
+}
+
+case "${1:-}" in
+  start)  shift; cmd_start "${1:-3}" ;;
+  stop)   cmd_stop ;;
+  status) cmd_status ;;
+  tail)   shift; cmd_tail "${1:-50}" ;;
+  clear)  cmd_clear ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "unknown command: $1"; usage; exit 1 ;;
+esac

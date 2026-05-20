@@ -1,0 +1,16 @@
+# Python deps for the Windows watcher.
+# Install into a venv at %USERPROFILE%\.screen-as-context\venv\
+#
+#   py -3 -m venv "%USERPROFILE%\.screen-as-context\venv"
+#   "%USERPROFILE%\.screen-as-context\venv\Scripts\python.exe" -m pip install -r requirements_win.txt
+#
+# Tested target: Python 3.10+ on Windows 10/11.
+
+pywin32>=306         # win32gui / win32ui / win32con / win32process
+Pillow>=10.0         # PNG encoding + DIB → image conversion
+psutil>=5.9          # process name lookup for pin-to-app
+winrt-Windows.Media.Ocr>=2.0.0       # built-in OCR engine
+winrt-Windows.Graphics.Imaging>=2.0.0
+winrt-Windows.Storage.Streams>=2.0.0
+winrt-Windows.Globalization>=2.0.0
+winrt-Windows.Foundation>=2.0.0      # transitive — required by the async APIs above
