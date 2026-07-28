@@ -51,7 +51,7 @@ final class AppState: ObservableObject {
     @Published var interval: Double = 3.0
     @Published var selectedRegion: CGRect? = nil    // Quartz screen coords (top-left origin)
 
-    @Published var isWatching: Bool = false
+    @Published private(set) var isWatching: Bool = false
     @Published var isSwappingPin: Bool = false      // brief flag during hot-swap
     @Published var lastTickAt: Date? = nil
     @Published var lastErrorMessage: String? = nil
@@ -64,6 +64,7 @@ final class AppState: ObservableObject {
 
     private var fastTimer: Timer?
     private var slowTimer: Timer?
+    private var watchingStartedAt: Date?
 
     init() {
         loadPersistedDefaults()
@@ -128,7 +129,7 @@ final class AppState: ObservableObject {
     /// daemon died, surface the daemon.log tail as the error and clear the
     /// preview so the panel stops showing stale content.
     func checkDaemonAlive() {
-        guard isWatching, !projectPath.isEmpty else { return }
+        guard isWatching, !isSwappingPin, !projectPath.isEmpty else { return }
         let ctx = URL(fileURLWithPath: projectPath).appendingPathComponent(".screen-context")
         let pidFile = ctx.appendingPathComponent("daemon.pid")
         let logFile = ctx.appendingPathComponent("daemon.log")
@@ -136,7 +137,9 @@ final class AppState: ObservableObject {
         var alive = false
         if let s = try? String(contentsOf: pidFile, encoding: .utf8),
            let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            alive = (kill(pid, 0) == 0)
+            // Checking both the Process object and PID prevents a stale PID file
+            // from producing a green "watching" state after PID reuse.
+            alive = WatcherController.shared.isRunning() && (kill(pid, 0) == 0)
         }
         if alive { return }
 
@@ -146,10 +149,7 @@ final class AppState: ObservableObject {
             tail = lines.joined(separator: " | ")
             if tail.isEmpty { tail = "(daemon.log empty)" }
         }
-        isWatching = false
-        latestPNGURL = nil
-        lastTickAt = nil
-        latestText = ""
+        endWatching()
         lastErrorMessage = "Watcher died: \(tail)"
     }
 
@@ -177,8 +177,21 @@ final class AppState: ObservableObject {
 
     func refreshHookStatus() { hookInstalled = HookInstaller.isInstalled() }
 
+    func beginWatching() {
+        isWatching = true
+        watchingStartedAt = Date()
+    }
+
+    func endWatching() {
+        isWatching = false
+        watchingStartedAt = nil
+        latestPNGURL = nil
+        lastTickAt = nil
+        latestText = ""
+    }
+
     func refreshLatestArtifacts() {
-        guard !projectPath.isEmpty else { return }
+        guard !isSwappingPin, !projectPath.isEmpty else { return }
         let ctx = URL(fileURLWithPath: projectPath).appendingPathComponent(".screen-context")
         let png = ctx.appendingPathComponent("latest.png")
         let txt = ctx.appendingPathComponent("latest.txt")
@@ -203,9 +216,35 @@ final class AppState: ObservableObject {
             latestPNGURL = nil
             lastTickAt = nil
         }
-        if let text = try? String(contentsOf: txt, encoding: .utf8) {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: txt.path),
+           let mtime = attrs[.modificationDate] as? Date,
+           Date().timeIntervalSince(mtime) <= staleThreshold,
+           let text = try? String(contentsOf: txt, encoding: .utf8) {
             let tail = String(text.suffix(1500))
             if tail != latestText { latestText = tail }
+        } else if !latestText.isEmpty {
+            latestText = ""
+        }
+
+        let successFile = ctx.appendingPathComponent("CONTEXT.md")
+        let successIsFresh: Bool
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: successFile.path),
+           let mtime = attrs[.modificationDate] as? Date {
+            successIsFresh = Date().timeIntervalSince(mtime) <= staleThreshold
+        } else {
+            successIsFresh = false
+        }
+
+        if isWatching,
+           let started = watchingStartedAt,
+           Date().timeIntervalSince(started) > staleThreshold,
+           !successIsFresh {
+            endWatching()
+            lastErrorMessage =
+                "No fresh capture arrived. The selected app may be closed or minimized, or Screen Recording permission may have changed."
+            Task { @MainActor in
+                try? await WatcherController.shared.stop()
+            }
         }
     }
 }

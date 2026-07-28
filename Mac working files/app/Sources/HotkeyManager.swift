@@ -20,7 +20,7 @@ final class HotkeyManager {
     }
 
     private func register() {
-        var hotKeyID = EventHotKeyID(signature: OSType(0x53414343), id: 1) // 'SACC'
+        let hotKeyID = EventHotKeyID(signature: OSType(0x53414343), id: 1) // 'SACC'
         let modifiers: UInt32 = UInt32(optionKey | cmdKey)
         let keyCode: UInt32 = UInt32(kVK_ANSI_S)
         var ref: EventHotKeyRef?

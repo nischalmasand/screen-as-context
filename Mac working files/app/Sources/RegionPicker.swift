@@ -1,6 +1,7 @@
 import AppKit
+import CoreGraphics
 
-/// Full-screen drag-to-select region picker for the primary display.
+/// Full-screen drag-to-select region picker for the display under the pointer.
 ///
 /// Returns a CGRect in **Quartz screen coordinates** (origin top-left) ready for
 /// `CGWindowListCreateImage`. Returns nil if the user cancels (ESC) or makes a
@@ -8,8 +9,12 @@ import AppKit
 @MainActor
 enum RegionPicker {
     static func pick(onComplete: @escaping (CGRect?) -> Void) {
-        guard let screen = NSScreen.main else { onComplete(nil); return }
-        // Window in NSScreen coords (origin lower-left). We cover only the primary display.
+        let pointer = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
+                ?? NSScreen.main else {
+            onComplete(nil)
+            return
+        }
         let win = RegionPickerWindow(screen: screen, onComplete: onComplete)
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -18,12 +23,10 @@ enum RegionPicker {
 
 final class RegionPickerWindow: NSWindow {
     private let onComplete: (CGRect?) -> Void
-    private let primaryScreen: NSScreen
     private var finished = false
 
     init(screen: NSScreen, onComplete: @escaping (CGRect?) -> Void) {
         self.onComplete = onComplete
-        self.primaryScreen = screen
         super.init(
             contentRect: screen.frame,
             styleMask: .borderless,
@@ -44,7 +47,7 @@ final class RegionPickerWindow: NSWindow {
         }
         self.contentView = view
         self.initialFirstResponder = view
-        // Set window frame to match the primary screen exactly.
+        // Set window frame to match the chosen screen exactly.
         self.setFrame(screen.frame, display: true)
     }
 
@@ -69,7 +72,7 @@ final class RegionPickerView: NSView {
     init(screen: NSScreen, onComplete: @escaping (CGRect?) -> Void) {
         self.screen = screen
         self.onComplete = onComplete
-        super.init(frame: screen.frame)
+        super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
         self.wantsLayer = true
         NSCursor.crosshair.push()
     }
@@ -118,12 +121,15 @@ final class RegionPickerView: NSView {
             onComplete(nil)
             return
         }
-        // Convert NSScreen coords (origin lower-left of primary screen) to Quartz
-        // coords (origin upper-left of primary screen).
-        let h = screen.frame.height
+        // Convert the local AppKit selection to global Quartz coordinates.
+        // AppKit's origin is at the lower-left of the main display; Quartz's
+        // origin is at its upper-left. This also handles displays to either side.
+        let globalX = screen.frame.minX + nsRect.minX
+        let globalMaxY = screen.frame.minY + nsRect.maxY
+        let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
         let quartz = CGRect(
-            x: nsRect.origin.x,
-            y: h - nsRect.origin.y - nsRect.height,
+            x: globalX,
+            y: mainDisplayHeight - globalMaxY,
             width: nsRect.width,
             height: nsRect.height
         )

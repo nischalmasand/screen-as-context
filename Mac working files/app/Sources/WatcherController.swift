@@ -1,106 +1,98 @@
 import Foundation
 import AppKit
+import Darwin
 
-/// Spawns and manages the watcher.py daemon process. One daemon per AppState lifetime.
+/// Spawns and manages one bundled watcher process without blocking the UI.
 @MainActor
 final class WatcherController {
     static let shared = WatcherController()
+
     private var process: Process?
     private var currentProject: String?
 
-    /// Find and kill any watcher.py processes spawned by previous app instances
-    /// (orphans with PPID=1) that are running our bundled watcher.py. Called once
-    /// on app launch. Designed to never block the main thread for more than ~1s.
-    static func killOrphans() {
+    /// Reap only true orphaned copies of this app's bundled watcher.
+    /// This runs off the main actor during launch.
+    nonisolated static func killOrphans() {
         guard let bundledScript = Bundle.main.resourceURL?
             .appendingPathComponent("watcher.py").path else { return }
-        let psTask = Process()
-        psTask.executableURL = URL(fileURLWithPath: "/bin/ps")
-        psTask.arguments = ["-ax", "-o", "pid=,command="]
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-ax", "-o", "pid=,ppid=,command="]
         let pipe = Pipe()
-        psTask.standardOutput = pipe
-        psTask.standardError = Pipe()
-        do { try psTask.run() } catch { return }
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do { try task.run() } catch { return }
 
-        // Drain the pipe BEFORE waitUntilExit — otherwise ps blocks on a full pipe
-        // buffer (Mac has many processes) and waitUntilExit deadlocks.
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-
-        // Bounded wait so a stuck ps can't hang the app.
-        let deadline = Date().addingTimeInterval(1.0)
-        while psTask.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if psTask.isRunning { psTask.terminate() }
-
-        for line in out.split(separator: "\n") {
-            guard line.contains(bundledScript) else { continue }
-            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            guard let pid = Int32(parts.first?.trimmingCharacters(in: .whitespaces) ?? "") else { continue }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let output = String(data: data, encoding: .utf8) ?? ""
+        for line in output.split(separator: "\n") {
+            let parts = line.split(
+                separator: " ",
+                maxSplits: 2,
+                omittingEmptySubsequences: true
+            )
+            guard parts.count == 3,
+                  let pid = Int32(parts[0]),
+                  let parentPID = Int32(parts[1]),
+                  parentPID == 1,
+                  parts[2].contains(bundledScript) else { continue }
             kill(pid, SIGTERM)
         }
-        Thread.sleep(forTimeInterval: 0.3)
-        let active = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".screen-as-context/active.json")
-        if let data = try? Data(contentsOf: active),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let pid = obj["pid"] as? Int32,
-           kill(pid, 0) != 0 {
-            try? FileManager.default.removeItem(at: active)
-        }
     }
 
-    /// Path to bundled watcher.py inside the .app, or fallback to repo root next to the binary.
     private var watcherScriptURL: URL {
-        if let r = Bundle.main.resourceURL?.appendingPathComponent("watcher.py"),
-           FileManager.default.fileExists(atPath: r.path) {
-            return r
+        if let resource = Bundle.main.resourceURL?.appendingPathComponent("watcher.py"),
+           FileManager.default.fileExists(atPath: resource.path) {
+            return resource
         }
-        // Dev fallback: ../../../watcher.py relative to the binary
-        let binDir = URL(fileURLWithPath: Bundle.main.bundlePath)
+        return URL(fileURLWithPath: Bundle.main.bundlePath)
             .deletingLastPathComponent()
-        return binDir.appendingPathComponent("watcher.py")
+            .appendingPathComponent("watcher.py")
     }
 
-    /// Path to a python with pyobjc. Tries, in order:
-    ///   1. bundled python inside the .app
-    ///   2. shared user venv at ~/.screen-as-context/venv
-    ///   3. project-local .venv
-    ///   4. system python via /usr/bin/env (usually missing pyobjc)
     private func pythonURL(forProject project: String) -> URL {
-        if let bundledPy = Bundle.main.resourceURL?
+        if let bundled = Bundle.main.resourceURL?
             .appendingPathComponent("python-runtime/bin/python3"),
-           FileManager.default.fileExists(atPath: bundledPy.path) {
-            return bundledPy
+           FileManager.default.fileExists(atPath: bundled.path) {
+            return bundled
         }
-        let sharedVenv = FileManager.default.homeDirectoryForCurrentUser
+        let shared = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".screen-as-context/venv/bin/python3")
-        if FileManager.default.fileExists(atPath: sharedVenv.path) {
-            return sharedVenv
+        if FileManager.default.fileExists(atPath: shared.path) {
+            return shared
         }
-        let projectVenv = URL(fileURLWithPath: project)
+        let local = URL(fileURLWithPath: project)
             .appendingPathComponent(".venv/bin/python3")
-        if FileManager.default.fileExists(atPath: projectVenv.path) {
-            return projectVenv
+        if FileManager.default.fileExists(atPath: local.path) {
+            return local
         }
         return URL(fileURLWithPath: "/usr/bin/env")
     }
 
-    func start(project: String, intervalSeconds: Double, pinApp: String?, region: CGRect? = nil) throws {
-        if isRunning() {
-            // Capture the existing process reference, terminate, then wait for it
-            // to actually die before spawning a new one. Otherwise the old watcher's
-            // signal handler races with the new one's startup and can clobber
-            // daemon.pid / active.json.
-            let oldProcess = process
-            stop()
-            if let p = oldProcess {
-                let deadline = Date().addingTimeInterval(3.0)
-                while p.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
+    func start(
+        project: String,
+        intervalSeconds: Double,
+        pinApp: String?,
+        region: CGRect? = nil,
+        forceOCRFailure: Bool = false,
+        testStartDelay: Double = 0
+    ) async throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            _ = CGRequestScreenCaptureAccess()
+            throw NSError(domain: "Watcher", code: 4, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Screen Recording access is required. Enable Screen as Context in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
+            ])
         }
+
+        if process != nil {
+            try await stop()
+        }
+
+        let canonicalProject = URL(fileURLWithPath: project)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
         let scriptURL = watcherScriptURL
         guard FileManager.default.fileExists(atPath: scriptURL.path) else {
             throw NSError(domain: "Watcher", code: 1, userInfo: [
@@ -108,92 +100,247 @@ final class WatcherController {
             ])
         }
 
-        let projectURL = URL(fileURLWithPath: project)
-        let ctxDir = projectURL.appendingPathComponent(".screen-context")
-        try? FileManager.default.createDirectory(at: ctxDir, withIntermediateDirectories: true)
-        let logURL = ctxDir.appendingPathComponent("daemon.log")
+        let contextDirectory = URL(fileURLWithPath: canonicalProject)
+            .appendingPathComponent(".screen-context")
+        try FileManager.default.createDirectory(
+            at: contextDirectory,
+            withIntermediateDirectories: true
+        )
+        let startupLock = try acquireStartupLock(contextDirectory)
+        defer { releaseStartupLock(startupLock) }
+        try assertNoLiveWatcher(contextDirectory)
+        if testStartDelay > 0 {
+            try? await Task.sleep(
+                nanoseconds: UInt64(testStartDelay * 1_000_000_000)
+            )
+        }
+        let logURL = contextDirectory.appendingPathComponent("daemon.log")
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }
 
+        // Remove session-state files before launch. Logs and keyframes remain.
+        for name in ["daemon.pid", "latest.png", "latest.txt", "CONTEXT.md"] {
+            try? FileManager.default.removeItem(
+                at: contextDirectory.appendingPathComponent(name)
+            )
+        }
+
         let task = Process()
-        let py = pythonURL(forProject: project)
-        if py.lastPathComponent == "env" {
-            task.executableURL = py
-            task.arguments = ["python3", scriptURL.path,
-                              "--project", project,
-                              "--interval", String(intervalSeconds)]
+        let python = pythonURL(forProject: canonicalProject)
+        if python.lastPathComponent == "env" {
+            task.executableURL = python
+            task.arguments = [
+                "python3", scriptURL.path,
+                "--project", canonicalProject,
+                "--interval", String(intervalSeconds),
+            ]
         } else {
-            task.executableURL = py
-            task.arguments = [scriptURL.path,
-                              "--project", project,
-                              "--interval", String(intervalSeconds)]
+            task.executableURL = python
+            task.arguments = [
+                scriptURL.path,
+                "--project", canonicalProject,
+                "--interval", String(intervalSeconds),
+            ]
         }
-        if let pin = pinApp, !pin.isEmpty {
-            task.arguments?.append(contentsOf: ["--pin-app", pin])
+        if let pinApp, !pinApp.isEmpty {
+            task.arguments?.append(contentsOf: ["--pin-app", pinApp])
         }
-        if let r = region {
-            let arg = "\(r.origin.x),\(r.origin.y),\(r.size.width),\(r.size.height)"
-            task.arguments?.append(contentsOf: ["--region", arg])
+        if let region {
+            let value = "\(region.origin.x),\(region.origin.y),\(region.width),\(region.height)"
+            task.arguments?.append(contentsOf: ["--region", value])
+        }
+        if forceOCRFailure {
+            task.arguments?.append("--test-force-ocr-failure")
         }
 
         let logHandle = try FileHandle(forWritingTo: logURL)
-        try? logHandle.seekToEnd()
+        _ = try? logHandle.seekToEnd()
         task.standardOutput = logHandle
         task.standardError = logHandle
 
         try task.run()
         process = task
-        currentProject = project
-        // pid file and global active.json are owned by watcher.py — see write_pid_files()
-        // in watcher.py. Don't write them here; the watcher's signal handler cleans them
-        // up on exit, including if the .app is force-killed.
+        currentProject = canonicalProject
 
-        // Post-spawn healthcheck: the watcher MUST write daemon.pid within 5.0s.
-        // If it doesn't (because Python crashed on a syntax error, ImportError,
-        // or the bundled script is invalid), surface the tail of daemon.log so the
-        // user sees the actual error instead of silent failure.
-        let pidFile = ctxDir.appendingPathComponent("daemon.pid")
-        let deadline = Date().addingTimeInterval(5.0)
-        var pidReady = false
-        while Date() < deadline {
-            if !task.isRunning { break }
-            if FileManager.default.fileExists(atPath: pidFile.path) {
-                pidReady = true
+        let expectedPID = task.processIdentifier
+        let pidFile = contextDirectory.appendingPathComponent("daemon.pid")
+        let deadline = Date().addingTimeInterval(5)
+        var ready = false
+        while Date() < deadline, task.isRunning {
+            if let value = try? String(contentsOf: pidFile, encoding: .utf8),
+               Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)) == expectedPID {
+                ready = true
                 break
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        if !pidReady || !task.isRunning {
-            // Capture the failure reason from the daemon log.
-            var tail = "(no daemon.log)"
-            if let data = try? Data(contentsOf: logURL),
-               let s = String(data: data, encoding: .utf8) {
-                let lines = s.split(separator: "\n").suffix(6)
-                tail = lines.joined(separator: " | ")
-                if tail.isEmpty { tail = "(daemon.log empty — Python may not have started at all)" }
-            }
-            // Clean up the half-broken state before throwing.
-            if task.isRunning { task.terminate() }
-            process = nil
-            currentProject = nil
+
+        guard ready, task.isRunning else {
+            let tail = logTail(at: logURL)
+            try await stop()
             throw NSError(domain: "Watcher", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Watcher failed to start. \(tail)"
             ])
         }
     }
 
-    func stop() {
-        if let p = process, p.isRunning {
-            // Watcher's signal handler removes daemon.pid + active.json on SIGTERM.
-            p.terminate()
+    func stop() async throws {
+        guard let task = process else {
+            currentProject = nil
+            return
         }
+        let project = currentProject
+        let expectedPID = task.processIdentifier
+
+        if task.isRunning {
+            task.terminate()
+            await waitForExit(task, timeout: 3)
+        }
+        if task.isRunning {
+            let result = kill(expectedPID, SIGKILL)
+            if result != 0 && errno != ESRCH {
+                throw NSError(domain: "Watcher", code: 5, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "The watcher could not be stopped safely. Capture may still be active (pid \(expectedPID))."
+                ])
+            }
+            await waitForExit(task, timeout: 1)
+        }
+
+        guard !task.isRunning else {
+            throw NSError(domain: "Watcher", code: 6, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "The watcher did not stop. Its ownership information was kept so it can still be stopped safely (pid \(expectedPID))."
+            ])
+        }
+        cleanPIDFile(project: project, expectedPID: expectedPID)
+        if process === task {
+            process = nil
+            currentProject = nil
+        }
+    }
+
+    /// AppKit does not reliably execute asynchronous work after Quit has begun.
+    /// Force-stop only this controller's known child before allowing the app to
+    /// exit, so screen capture can never survive its parent application.
+    func stopImmediatelyForApplicationTermination() -> Bool {
+        guard let task = process else {
+            currentProject = nil
+            return true
+        }
+        let project = currentProject
+        let expectedPID = task.processIdentifier
+        if task.isRunning {
+            let result = kill(expectedPID, SIGKILL)
+            if result != 0 && errno != ESRCH {
+                return false
+            }
+        }
+        Self.cleanPIDFileOnDisk(project: project, expectedPID: expectedPID)
         process = nil
         currentProject = nil
+        return true
     }
 
     func isRunning() -> Bool {
-        guard let p = process else { return false }
-        return p.isRunning
+        process?.isRunning == true
+    }
+
+    private func waitForExit(_ task: Process, timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while task.isRunning, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// Hold a separate startup lock from preflight through PID readiness. This
+    /// closes the gap where two app instances could both pass preflight and one
+    /// could delete the other watcher's newly written PID.
+    private func acquireStartupLock(_ contextDirectory: URL) throws -> Int32 {
+        let lockURL = contextDirectory.appendingPathComponent("startup.lock")
+        let descriptor = Darwin.open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard descriptor >= 0 else {
+            throw NSError(domain: "Watcher", code: 7, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "The project startup lock could not be opened: \(lockURL.path)"
+            ])
+        }
+        guard Darwin.lockf(descriptor, F_TLOCK, 0) == 0 else {
+            Darwin.close(descriptor)
+            throw NSError(domain: "Watcher", code: 8, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Another Screen as Context window is already starting this project. Wait a moment or stop that watcher first."
+            ])
+        }
+        return descriptor
+    }
+
+    private func releaseStartupLock(_ descriptor: Int32) {
+        _ = Darwin.lockf(descriptor, F_ULOCK, 0)
+        Darwin.close(descriptor)
+    }
+
+    /// Called only while the startup lock is held.
+    private func assertNoLiveWatcher(_ contextDirectory: URL) throws {
+        let lockURL = contextDirectory.appendingPathComponent("daemon.lock")
+        let descriptor = Darwin.open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard descriptor >= 0 else {
+            throw NSError(domain: "Watcher", code: 10, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "The project capture lock could not be opened: \(lockURL.path)"
+            ])
+        }
+        defer { Darwin.close(descriptor) }
+
+        guard Darwin.lockf(descriptor, F_TLOCK, 0) == 0 else {
+            throw NSError(domain: "Watcher", code: 11, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "This project is already being watched by another Screen as Context window. Stop that watcher before starting a new one."
+            ])
+        }
+        defer { _ = Darwin.lockf(descriptor, F_ULOCK, 0) }
+
+        let pidFile = contextDirectory.appendingPathComponent("daemon.pid")
+        guard let raw = try? String(contentsOf: pidFile, encoding: .utf8),
+              let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            try? FileManager.default.removeItem(at: pidFile)
+            return
+        }
+        if kill(pid, 0) == 0 {
+            throw NSError(domain: "Watcher", code: 9, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "This project has a live watcher (pid \(pid)). Stop it before starting another one."
+            ])
+        }
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    private func cleanPIDFile(project: String?, expectedPID: Int32) {
+        Self.cleanPIDFileOnDisk(project: project, expectedPID: expectedPID)
+    }
+
+    nonisolated private static func cleanPIDFileOnDisk(
+        project: String?,
+        expectedPID: Int32
+    ) {
+        guard let project else { return }
+        let pidFile = URL(fileURLWithPath: project)
+            .appendingPathComponent(".screen-context/daemon.pid")
+        guard let value = try? String(contentsOf: pidFile, encoding: .utf8),
+              Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)) == expectedPID else {
+            return
+        }
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    private func logTail(at url: URL) -> String {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "(no daemon.log)"
+        }
+        let tail = text.split(separator: "\n").suffix(6).joined(separator: " | ")
+        return tail.isEmpty
+            ? "(daemon.log empty — Python may not have started at all)"
+            : tail
     }
 }

@@ -32,18 +32,9 @@ enum SetupManager {
     static func isVenvReady() -> Bool {
         if bundledPython != nil { return true }
         let py = venvDir.appendingPathComponent("bin/python3")
-        guard FileManager.default.fileExists(atPath: py.path) else { return false }
-        // Verify pyobjc imports succeed.
-        let task = Process()
-        task.executableURL = py
-        task.arguments = ["-c", "import Quartz, Vision, AppKit"]
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
-        do {
-            try task.run()
-            task.waitUntilExit()
-            return task.terminationStatus == 0
-        } catch { return false }
+        // Keep app launch non-blocking. The setup flow verifies imports after
+        // installation, and watcher startup surfaces any later runtime damage.
+        return FileManager.default.isExecutableFile(atPath: py.path)
     }
 
     // MARK: - Steps
@@ -59,7 +50,14 @@ enum SetupManager {
 
         Task.detached(priority: .userInitiated) {
             // Find a system python3.
-            let py3 = which("python3") ?? "/usr/bin/python3"
+            let fallback = "/usr/bin/python3"
+            guard let py3 = which("python3")
+                    ?? (FileManager.default.isExecutableFile(atPath: fallback) ? fallback : nil) else {
+                completion(
+                    "Python 3 is missing. Install Apple's free Command Line Tools, reopen the app, and run setup again. In Terminal: xcode-select --install"
+                )
+                return
+            }
             onLine("Using \(py3)")
 
             // 1. Create venv if missing.
@@ -68,7 +66,9 @@ enum SetupManager {
                 onLine("Creating venv at \(dir.path)…")
                 let code = await runStreaming(py3, args: ["-m", "venv", dir.path], onLine: onLine)
                 if code != 0 {
-                    completion("venv create exited with code \(code)")
+                    completion(
+                        "Python setup could not create its private environment (exit \(code)). Install Apple's Command Line Tools, then try again."
+                    )
                     return
                 }
             } else {
@@ -88,7 +88,9 @@ enum SetupManager {
                 "pyobjc-framework-Cocoa",
             ], onLine: onLine)
             if code != 0 {
-                completion("pip install pyobjc exited with code \(code)")
+                completion(
+                    "The screen-reading libraries could not be downloaded (exit \(code)). Check your internet connection, then try again."
+                )
                 return
             }
 
@@ -119,18 +121,7 @@ enum SetupManager {
     /// Best-effort detection: have we successfully captured at least one frame from
     /// any previous run for this binary identity?
     static func isScreenRecordingPermissionLikelyGranted() -> Bool {
-        // Heuristic: try a 1×1 capture of the primary display via CGWindowList.
-        // If it returns nil, we don't have permission (CGWindowListCreateImage returns
-        // a black/empty image OR nil when permission is missing — varies by OS).
-        guard let screen = NSScreen.main else { return false }
-        let probeRect = CGRect(x: screen.frame.midX, y: screen.frame.midY, width: 1, height: 1)
-        let img = CGWindowListCreateImage(
-            probeRect,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            .nominalResolution
-        )
-        return img != nil
+        CGPreflightScreenCaptureAccess()
     }
 
     // MARK: - First run flag

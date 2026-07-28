@@ -1,77 +1,97 @@
-# Screen as Context — source code (Mac)
+# Screen as Context — Mac source code
 
-You're in the "tinker with" folder. Here are all the files needed to build, modify, or extend the macOS app.
+This folder contains everything needed to build, test, or change the macOS app.
 
-## What this is
+## What the pieces do
 
-A macOS app that streams what's on your screen into Claude Code automatically — so prompts you send to Claude carry the latest screen state without you taking screenshots.
+1. `watcher.py` captures an active window, a chosen app, or a selected screen area. It reads on-screen text with Apple Vision and writes the result into the selected project's `.screen-context/` folder.
+2. `app/Sources/` contains the SwiftUI floating panel used to choose a project, capture target, and frequency.
+3. `HookInstaller.swift` installs the Claude Code connector that adds fresh screen context whenever a prompt is sent.
 
-It has three moving pieces:
+Read `CLAUDE.md` in this folder for the complete architecture, decisions, known limitations, and file-by-file guide.
 
-1. **`watcher.py`** — a Python daemon that uses `pyobjc` to capture a window/region every N seconds, runs Apple Vision OCR on it, and writes diffs + screenshots into the watched project's `.screen-context/` folder.
-2. **`ScreenAsContext.app`** — a SwiftUI floating panel (in `app/Sources/`) that gives you a UI to start/stop the daemon, pick what to watch, and see a live preview.
-3. **A Claude Code hook** — a tiny bash script auto-installed into `~/.claude/hooks/` that injects the daemon's output into every prompt you send to Claude Code.
+## Build it
 
-For the full architecture, decisions, gotchas, and roadmap, read **`CLAUDE.md`** — it's the master design doc. If you `cd` into this folder and run `claude`, Claude Code will auto-load it.
+Requirements:
 
-## Quick build
+- macOS 14 or newer
+- Xcode Command Line Tools (provides the compiler and normally Python 3)
+- an internet connection for first-time setup
+
+From this folder:
 
 ```bash
-# One-time: set up the Python runtime + the Claude hook (the .app does this for end users
-# via its built-in welcome wizard; here we do it manually).
-python3 -m venv ~/.screen-as-context/venv
-~/.screen-as-context/venv/bin/pip install -r requirements.txt
-
-# Build the .app
 ./app/build.sh
-# → produces build/ScreenAsContext.app
-
-# Launch
 open build/ScreenAsContext.app
 ```
 
-The first launch will run the welcome wizard, which installs the Claude Code hook. After that, the app is ready.
+The first launch guides you through Python setup, Claude Code connection, and Screen Recording permission.
 
-## Quick edits
+## Make changes with Claude Code
 
-- **UI tweaks** — `app/Sources/FloatingPanelView.swift` (SwiftUI; rebuild after editing)
-- **Welcome wizard** — `app/Sources/FirstRunSheet.swift` + `SetupManager.swift`
-- **Capture logic** — `watcher.py` (Python)
-- **What goes into Claude's context** — `app/Sources/HookInstaller.swift` (the embedded hook body)
-- **Region picker** — `app/Sources/RegionPicker.swift`
+Open a terminal in this folder and start Claude Code. It will read `CLAUDE.md` automatically.
 
-## Package a release
+Useful starting points:
+
+- Main panel UI: `app/Sources/FloatingPanelView.swift`
+- First-run experience: `app/Sources/FirstRunSheet.swift`
+- Capture and OCR: `watcher.py`
+- Claude Code context connector: `app/Sources/HookInstaller.swift`
+- Selected-area overlay: `app/Sources/RegionPicker.swift`
+
+Make and test changes here. Do not edit a copy inside `Direct install/`; that folder is only for finished packages.
+
+## Test before sharing
+
+```bash
+./app/test-release.sh
+```
+
+The release gate checks:
+
+- active-window capture;
+- pinned-app capture;
+- selected-area capture;
+- clean immediate stopping;
+- direct duplicate-watcher plus established and simultaneous second-app rejection;
+- real Claude Code hook delivery;
+- separate cursors and real OCR delivery for separate Claude sessions;
+- no context leakage into unrelated projects or unrelated PIDs;
+- no false match between project paths sharing a prefix;
+- screenshot delivery even when no OCR diff log exists;
+- forced OCR failure, visible stalled-state error, and automatic stop;
+- selected-area PNG dimensions at Retina scale;
+- Apple Silicon and Intel support;
+- signature validity;
+- Python 3.9 compatibility;
+- bundled-source consistency.
+
+Do not package a release unless every check passes.
+
+## Package it
 
 ```bash
 ./app/build-zip.sh
-# → produces dist/ScreenAsContext-<version>-<hash>.zip + a README.txt for users
 ```
 
-Slack both files to whoever wants the app. They unzip, drag to /Applications, double-click.
+This creates:
 
-## Headless / CLI
+- `dist/ScreenAsContext-<version>-<hash>.zip`
+- a matching designer-friendly `README.txt`
+
+Public packages are ad-hoc signed by default, so a private local development identity cannot be included accidentally. Users may need to right-click the app and choose Open the first time.
+
+To use a public Apple Developer ID instead, provide it explicitly with `SAC_SIGN_IDENTITY`.
+
+The package script validates the generic bundle ID, both Mac architectures, minimum macOS version, signature, source consistency, and common privacy leaks before creating the archive, then extracts and verifies the archive again.
+
+## Headless testing
 
 ```bash
-./wctl start              # default 3 s interval
+./wctl start
 ./wctl status
 ./wctl tail 100
 ./wctl stop
-./wctl clear
 ```
 
-Useful for testing the daemon in isolation without the GUI.
-
-## Requirements
-
-- macOS 14 (Sonoma) or newer
-- Swift 6+ (ships with Xcode Command Line Tools — `xcode-select --install`)
-- `python3` (ships with modern macOS)
-
-## License / ownership
-
-This is a personal/internal tool. Use, modify, and redistribute freely within your team. No warranty.
-
-## See also
-
-- **`CLAUDE.md`** — full design context (auto-loaded by Claude Code in this folder)
-- The README.md at the top of the distribution folder explains the bigger picture
+The command-line controller is useful for testing the Python watcher without the floating panel.

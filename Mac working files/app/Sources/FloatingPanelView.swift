@@ -4,6 +4,7 @@ import AppKit
 struct FloatingPanelView: View {
     @ObservedObject var state: AppState
     @State private var transientError: String? = nil
+    @State private var transitionLabel: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -105,6 +106,7 @@ struct FloatingPanelView: View {
                 }
             }
         }
+        .disabled(state.isWatching || transitionLabel != nil)
     }
 
     private var captureSection: some View {
@@ -117,7 +119,7 @@ struct FloatingPanelView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(state.isWatching)
+            .disabled(state.isWatching || transitionLabel != nil)
             .onChange(of: state.captureMode) { _, _ in state.persistDefaults() }
 
             Group {
@@ -178,6 +180,7 @@ struct FloatingPanelView: View {
             }
         }
         .frame(height: 140)
+        .allowsHitTesting(transitionLabel == nil)
     }
 
     private func appRow(_ entry: AppEntry) -> some View {
@@ -221,6 +224,7 @@ struct FloatingPanelView: View {
     }
 
     private func selectApp(_ entry: AppEntry) {
+        guard transitionLabel == nil else { return }
         guard entry.name != state.pinAppName else { return }   // same app, ignore
         state.pinAppName = entry.name
         state.persistDefaults()
@@ -231,32 +235,31 @@ struct FloatingPanelView: View {
 
     private func hotSwapPin() {
         state.isSwappingPin = true
+        transitionLabel = "Switching…"
         // Clear the old preview so we don't render the previous app's last frame
         // while the new watcher is spinning up.
         state.latestPNGURL = nil
         state.lastTickAt = nil
         state.latestText = ""
         Task { @MainActor in
-            // Stop current watcher, give it a brief moment to release pid files,
-            // then start fresh with the new pin.
-            WatcherController.shared.stop()
-            try? await Task.sleep(nanoseconds: 400_000_000)
             do {
-                try WatcherController.shared.start(
+                // start() owns the stop-and-wait transition. Keeping that
+                // lifecycle in one place prevents duplicate watchers when the
+                // capture interval is long.
+                try await WatcherController.shared.start(
                     project: state.projectPath,
                     intervalSeconds: state.interval,
                     pinApp: state.pinAppName.isEmpty ? nil : state.pinAppName,
                     region: nil
                 )
+                state.beginWatching()
                 state.lastErrorMessage = nil
             } catch {
                 state.lastErrorMessage = error.localizedDescription
-                state.isWatching = false
-                state.latestPNGURL = nil
-                state.lastTickAt = nil
-                state.latestText = ""
+                state.endWatching()
             }
             state.isSwappingPin = false
+            transitionLabel = nil
         }
     }
 
@@ -283,7 +286,7 @@ struct FloatingPanelView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(state.isWatching)
+                .disabled(state.isWatching || transitionLabel != nil)
             }
         }
     }
@@ -303,7 +306,7 @@ struct FloatingPanelView: View {
             HStack(spacing: 8) {
                 Text("1s").font(.caption2).foregroundStyle(.secondary)
                 Slider(value: $state.interval, in: 1...30, step: 0.5)
-                    .disabled(state.isWatching)
+                    .disabled(state.isWatching || transitionLabel != nil)
                     .onChange(of: state.interval) { _, _ in state.persistDefaults() }
                 Text("30s").font(.caption2).foregroundStyle(.secondary)
             }
@@ -333,7 +336,18 @@ struct FloatingPanelView: View {
 
     @ViewBuilder
     private var startStopButton: some View {
-        if state.isWatching {
+        if let transitionLabel {
+            Button(action: {}) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(transitionLabel).fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(true)
+        } else if state.isWatching {
             Button(action: stop) {
                 Label("Stop", systemImage: "stop.fill")
                     .fontWeight(.semibold)
@@ -428,6 +442,13 @@ struct FloatingPanelView: View {
                         .foregroundStyle(.primary.opacity(0.85))
                         .textSelection(.enabled)
                         .lineLimit(6)
+                    if !SetupManager.isScreenRecordingPermissionLikelyGranted() {
+                        Button("Open Screen Recording Settings") {
+                            SetupManager.openScreenRecordingSettings()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                    }
                 }
                 Spacer()
                 Button("Dismiss") {
@@ -487,30 +508,40 @@ struct FloatingPanelView: View {
         state.lastErrorMessage = nil
         transientError = nil
 
-        do {
+        transitionLabel = "Starting…"
+        Task { @MainActor in
+          do {
             let pin = state.captureMode == .pinApp ? state.pinAppName : nil
             let region = state.captureMode == .region ? state.selectedRegion : nil
-            try WatcherController.shared.start(
+            try await WatcherController.shared.start(
                 project: state.projectPath,
                 intervalSeconds: state.interval,
                 pinApp: pin,
                 region: region
             )
-            state.isWatching = true
-        } catch {
+            state.beginWatching()
+          } catch {
             // start() throws if the post-spawn healthcheck failed. The message
             // includes the daemon.log tail with the actual cause.
-            state.isWatching = false
+            state.endWatching()
             transientError = error.localizedDescription
             state.lastErrorMessage = error.localizedDescription
+          }
+          transitionLabel = nil
         }
     }
 
     private func stop() {
-        WatcherController.shared.stop()
-        state.isWatching = false
-        state.latestPNGURL = nil
-        state.lastTickAt = nil
-        state.latestText = ""
+        transitionLabel = "Stopping…"
+        Task { @MainActor in
+          do {
+            try await WatcherController.shared.stop()
+            state.endWatching()
+          } catch {
+            state.lastErrorMessage = error.localizedDescription
+            transientError = error.localizedDescription
+          }
+            transitionLabel = nil
+        }
     }
 }

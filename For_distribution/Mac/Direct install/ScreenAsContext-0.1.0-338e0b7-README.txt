@@ -11,17 +11,22 @@ ScreenAsContext — install in 60 seconds
    this once.
 
 4. The "Welcome to Screen as Context" window appears. Click Run setup.
-   This takes about 30 seconds:
+   This takes about 30 seconds and needs an internet connection:
        - Installs the Python libraries it needs to read your screen
        - Installs the Claude Code hook so prompts auto-carry context
        - Opens System Settings so you can grant Screen Recording
 
+   If your Mac does not already have Python 3, the app will ask you to
+   install Apple's free Command Line Tools first. Reopen the app after
+   that installation and run setup again.
+
 5. When System Settings opens, find "ScreenAsContext" in the list and
    turn it ON. Come back to the app and click "I granted it — continue".
 
-6. Done. Pick a project folder, choose what to capture, click Start
-   watching. Every prompt you send in Claude Code now carries fresh
-   screen context automatically — no screenshots needed.
+6. Done. Open Claude Code in the same project folder you select in the
+   app. Choose what to capture, then click Start watching. Prompts in
+   that project's Claude session now carry fresh screen context
+   automatically — other projects do not receive it.
 
 If anything goes wrong, check ~/.screen-as-context/ and your project's
-.screen-context/daemon.log for hints. Or ping whoever shared this with you.
+.screen-context/daemon.log for hints, or ask whoever shared the app with you.

@@ -9,60 +9,104 @@ DAEMON_LOG="$CTX/daemon.log"
 OCR_LOG="$CTX/ocr.log"
 PY="${PYTHON:-python3}"
 VENV_PY="$ROOT/.venv/bin/python3"
-[[ -x "$VENV_PY" ]] && PY="$VENV_PY"
+SHARED_VENV_PY="$HOME/.screen-as-context/venv/bin/python3"
+if [[ -x "$VENV_PY" ]]; then
+  PY="$VENV_PY"
+elif [[ -x "$SHARED_VENV_PY" ]]; then
+  PY="$SHARED_VENV_PY"
+fi
 
 mkdir -p "$CTX"
 
-is_running() {
+read_pid() {
   [[ -f "$PID_FILE" ]] || return 1
   local pid
-  pid=$(cat "$PID_FILE" 2>/dev/null || echo "")
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+  pid=$(cat "$PID_FILE" 2>/dev/null || true)
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+is_owned_watcher() {
+  local pid command
+  pid=$(read_pid) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  command=$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)
+  [[ "$command" == *"watcher.py --project $ROOT --interval "* ]]
+}
+
+guard_pid_file() {
+  local pid
+  pid=$(read_pid) || {
+    rm -f "$PID_FILE"
+    return 0
+  }
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  if ! is_owned_watcher; then
+    echo "refusing: daemon.pid points to another live process (pid $pid)" >&2
+    exit 1
+  fi
+  return 1
 }
 
 cmd_start() {
   local interval="${1:-3}"
-  if is_running; then
+  if is_owned_watcher; then
     echo "watcher already running (pid $(cat "$PID_FILE"))"
     exit 1
   fi
-  rm -f "$PID_FILE"
-  nohup "$PY" "$ROOT/watcher.py" --interval "$interval" >>"$DAEMON_LOG" 2>&1 &
-  echo $! >"$PID_FILE"
-  sleep 0.3
-  if is_running; then
-    echo "watcher started (pid $(cat "$PID_FILE"), interval ${interval}s)"
-  else
-    echo "watcher failed to start — see $DAEMON_LOG"
-    exit 1
-  fi
+  guard_pid_file || true
+
+  nohup "$PY" "$ROOT/watcher.py" \
+    --project "$ROOT" --interval "$interval" >>"$DAEMON_LOG" 2>&1 &
+  local spawned_pid=$!
+  local i pid=""
+  for ((i = 0; i < 50; i++)); do
+    if ! kill -0 "$spawned_pid" 2>/dev/null; then break; fi
+    pid=$(read_pid 2>/dev/null || true)
+    if [[ "$pid" == "$spawned_pid" ]] && is_owned_watcher; then
+      echo "watcher started (pid $pid, interval ${interval}s)"
+      return
+    fi
+    sleep 0.1
+  done
+  echo "watcher failed to start — see $DAEMON_LOG" >&2
+  exit 1
 }
 
 cmd_stop() {
-  if ! is_running; then
+  if ! is_owned_watcher; then
+    guard_pid_file || true
     echo "watcher not running"
-    rm -f "$PID_FILE"
     return
   fi
   local pid
   pid=$(cat "$PID_FILE")
   kill -TERM "$pid"
-  for _ in 1 2 3 4 5; do
-    sleep 0.3
-    kill -0 "$pid" 2>/dev/null || break
+  local i
+  for ((i = 0; i < 50; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [[ "$(read_pid 2>/dev/null || true)" == "$pid" ]] && rm -f "$PID_FILE"
+      echo "watcher stopped"
+      return
+    fi
+    sleep 0.1
   done
-  rm -f "$PID_FILE"
-  echo "watcher stopped"
+  echo "watcher did not stop after 5 seconds; pid file was kept for safety" >&2
+  exit 1
 }
 
 cmd_status() {
-  if is_running; then
+  if is_owned_watcher; then
     local pid lines last
     pid=$(cat "$PID_FILE")
     lines=$([[ -f "$OCR_LOG" ]] && wc -l <"$OCR_LOG" | tr -d ' ' || echo 0)
     last=$([[ -f "$CTX/latest.txt" ]] && date -r "$CTX/latest.txt" "+%H:%M:%S" || echo "—")
     echo "running   pid=$pid  ocr.log lines=$lines  last tick=$last"
   else
+    guard_pid_file || true
     echo "stopped"
   fi
 }
@@ -76,6 +120,7 @@ cmd_tail() {
 cmd_clear() {
   : >"$OCR_LOG" 2>/dev/null || true
   rm -f "$CTX/latest.txt" "$CTX/latest.png" "$CTX/.hook-cursor"
+  rm -rf "$CTX/.hook-cursors"
   rm -f "$CTX/keyframes/"*.png 2>/dev/null || true
   echo "cleared"
 }

@@ -39,13 +39,15 @@ You'll only need to do this once.
 
 ## First-time setup (takes about 30 seconds)
 
-A **Welcome** window opens the first time you launch. Click **Run setup**. The app then does three things for you, in order:
+A **Welcome** window opens the first time you launch. You need an internet connection for this one-time setup. Click **Run setup**. The app then does three things for you, in order:
 
 1. **Sets up screen reading** — installs the bits needed to capture your screen and read text from it (about 30 seconds, you'll see a progress bar).
 2. **Connects to Claude Code** — adds a small connector so Claude knows about your screen automatically.
 3. **Asks for screen access** — macOS will pop open System Settings → find **ScreenAsContext** in the list → flip the toggle on → come back to the welcome window → click **I granted it — continue**.
 
 When you see **"You're all set"**, click **Get started**. Done.
+
+If Python 3 is missing, the app will ask you to install Apple's free Command Line Tools first. Follow that prompt, reopen Screen as Context, and run setup again.
 
 ---
 
@@ -71,7 +73,7 @@ How often it captures. Default is 3 seconds. Slower (10s, 30s) for processes tha
 ### 4. Start watching
 Click it. The status dot turns green. The live preview at the bottom starts updating.
 
-Now whenever you send a prompt in Claude Code — in any terminal, any project — Claude sees what's on your screen. You don't have to do anything else.
+Now open Claude Code from that same project folder. Prompts in that project receive the fresh screen context; other projects do not. This prevents one project's screen from leaking into another Claude session.
 
 ### 5. Live preview
 Shows the latest screenshot and the text read from it, refreshed every tick. Confirms the watcher is working.
@@ -96,7 +98,7 @@ You can also leave it running forever. It uses very little battery when idle.
 
 ## A few things worth knowing
 
-**Privacy:** Nothing leaves your machine. The app captures screenshots, reads text from them, and writes those to local files in your project folder. The Claude Code connector reads those files when you submit a prompt. No cloud, no servers, no Ather IT, nothing.
+**Privacy:** The app has no server of its own. Screenshots and OCR files stay in your selected project folder. When you submit a Claude Code prompt, the connector adds fresh OCR context to that prompt, so it follows the same network and privacy rules as the rest of your Claude Code conversation.
 
 **Where it stores things:**
 - Inside the project you're watching, a folder called `.screen-context/` appears (this is what Claude reads from).
@@ -121,12 +123,12 @@ The orange chip tells you what's missing — usually a project folder or, if you
 Most likely macOS revoked Screen Recording permission. Go to **System Settings → Privacy & Security → Screen & System Audio Recording** and make sure **ScreenAsContext** is turned on. Then quit and reopen the app.
 
 **"I'm in Claude Code but nothing seems to be coming through"**
-Make sure the panel shows the **green status dot** (watcher is actually running). If the dot is green but Claude doesn't seem to see your screen, the Claude session you're typing in might have started *before* the connector was installed. Quit that one Claude session and start a new one — every fresh `claude` automatically picks up the connector.
+Make sure the panel shows the **green status dot** and that Claude Code was started from the exact same project folder selected in the app. If the session started before the connector was installed, run `/hooks` in Claude Code or restart that one Claude session.
 
 **"It's slow / my fan kicks on"**
 Reduce the capture interval (move the slider toward 30s). Region mode is also lighter than full-window mode if you only need a specific area.
 
-**Anything else** — ping Nischal (`nischal.masand@atherenergy.com`).
+**Anything else** — ask whoever shared the app with you, or open an issue in the project repository.
 
 ---
 

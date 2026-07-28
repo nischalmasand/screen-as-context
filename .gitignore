@@ -29,3 +29,6 @@ DerivedData/
 
 # Local Claude Code settings (contains session-specific paths)
 .claude/settings.local.json
+
+# Local Codex settings (contains machine-specific hook paths)
+.codex/

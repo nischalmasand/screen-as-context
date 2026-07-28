@@ -29,8 +29,13 @@ Run these from inside this `Mac working files/` folder:
 # Launch
 open build/ScreenAsContext.app
 
-# Package a release (produces dist/ScreenAsContext-…-.zip + README)
+# Package a public release. This forces a generic ad-hoc signature unless
+# SAC_SIGN_IDENTITY is explicitly provided.
 ./app/build-zip.sh
+
+# Run the full release gate before packaging. It verifies active-window,
+# pinned-app, region, immediate stop, duplicate lock, OCR, and Claude isolation.
+./app/test-release.sh
 
 # Stop everything cleanly
 pkill -f ScreenAsContext
@@ -48,4 +53,13 @@ For architecture, design rationale, decision log, gotchas, and roadmap, see **`.
 
 ## Where the distribution lives
 
-For shipping a build to a non-coder, see **`../For_distribution/Mac/`**. Drop the latest `dist/*.zip` and `*-README.txt` into `../For_distribution/Mac/Direct install/` and they're ready to share.
+For shipping a build to a non-coder, see **`../For_distribution/Mac/`**. Only copy a package there after the full release gate passes, then run the root privacy audit described in `../CLAUDE.md`.
+
+## First-time setup requirement
+
+The small app bundle does not contain Python. On a new Mac, setup needs:
+
+- an internet connection to download Apple’s screen-reading libraries;
+- Python 3, normally supplied by Apple’s free Command Line Tools.
+
+The welcome flow now explains what to install if Python is missing.
